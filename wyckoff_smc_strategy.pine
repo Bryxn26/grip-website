@@ -1,0 +1,383 @@
+// This Pine Script™ is subject to the terms of the Mozilla Public License 2.0
+// https://mozilla.org/MPL/2.0/
+// Wyckoff + SMC Day Trading Strategy (MNQ/MGC)
+// Multi-Timeframe | Order Blocks | FVGs | Spring/Upthrust Detection
+// Target: 65% WR | 1:3 RR
+
+//@version=5
+strategy("Wyckoff SMC Strategy", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=2, initial_capital=10000, commission_value=0.04, slippage=1)
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+// -- Trading Range Detection --
+grp_range = "══ Trading Range Detection ══"
+rangeLookback     = input.int(50, "Range Lookback Period", minval=10, maxval=200, group=grp_range)
+rangeATRMult      = input.float(0.5, "Range Width Filter (ATR mult)", minval=0.1, maxval=3.0, step=0.1, group=grp_range)
+consolidationBars = input.int(10, "Min Bars in Range", minval=5, maxval=50, group=grp_range)
+
+// -- Wyckoff Settings --
+grp_wyckoff = "══ Wyckoff Spring / Upthrust ══"
+springDepth       = input.float(0.3, "Spring Depth (ATR mult)", minval=0.1, maxval=2.0, step=0.1, group=grp_wyckoff, tooltip="How far price must break below support to qualify as a Spring")
+upthrustDepth     = input.float(0.3, "Upthrust Depth (ATR mult)", minval=0.1, maxval=2.0, step=0.1, group=grp_wyckoff, tooltip="How far price must break above resistance to qualify as an Upthrust")
+volumeSpikeMult   = input.float(1.5, "Volume Spike Multiplier", minval=1.0, maxval=5.0, step=0.1, group=grp_wyckoff, tooltip="Volume must be this many times the average to confirm")
+volAvgLen         = input.int(20, "Volume Average Length", minval=5, maxval=50, group=grp_wyckoff)
+
+// -- SMC: Order Blocks --
+grp_ob = "══ Order Blocks ══"
+obLookback   = input.int(20, "OB Lookback", minval=5, maxval=50, group=grp_ob)
+obShowBull   = input.bool(true, "Show Bullish OBs", group=grp_ob)
+obShowBear   = input.bool(true, "Show Bearish OBs", group=grp_ob)
+obMaxAge     = input.int(100, "Max OB Age (bars)", minval=10, maxval=500, group=grp_ob)
+
+// -- SMC: Fair Value Gaps --
+grp_fvg = "══ Fair Value Gaps ══"
+fvgShow      = input.bool(true, "Show FVGs", group=grp_fvg)
+fvgMinSize   = input.float(0.2, "Min FVG Size (ATR mult)", minval=0.05, maxval=1.0, step=0.05, group=grp_fvg)
+fvgMaxAge    = input.int(50, "Max FVG Age (bars)", minval=5, maxval=200, group=grp_fvg)
+
+// -- Multi-Timeframe --
+grp_mtf = "══ Multi-Timeframe Bias ══"
+htfTimeframe = input.timeframe("15", "HTF Timeframe", group=grp_mtf)
+htfEmaLen    = input.int(50, "HTF EMA Length", minval=10, maxval=200, group=grp_mtf)
+
+// -- Risk Management --
+grp_risk = "══ Risk Management ══"
+rrRatio      = input.float(3.0, "Reward:Risk Ratio", minval=1.0, maxval=10.0, step=0.5, group=grp_risk)
+slBuffer     = input.float(0.2, "SL Buffer (ATR mult)", minval=0.0, maxval=1.0, step=0.05, group=grp_risk, tooltip="Extra buffer added beyond spring/upthrust wick")
+maxDailyTrades = input.int(3, "Max Trades Per Day", minval=1, maxval=10, group=grp_risk)
+
+// -- Session Filter --
+grp_session = "══ Session Filter ══"
+useSession   = input.bool(true, "Filter by Session", group=grp_session)
+sessionStart = input.int(930, "Session Start (HHMM)", minval=0, maxval=2359, group=grp_session, tooltip="e.g. 930 = 9:30 AM ET for NY open")
+sessionEnd   = input.int(1200, "Session End (HHMM)", minval=0, maxval=2359, group=grp_session, tooltip="e.g. 1200 = 12:00 PM ET")
+
+// -- Visual --
+grp_vis = "══ Visuals ══"
+showRangeBox  = input.bool(true, "Show Trading Range Box", group=grp_vis)
+showHTFBias   = input.bool(true, "Show HTF Bias Background", group=grp_vis)
+showLabels    = input.bool(true, "Show Entry Labels", group=grp_vis)
+showTPSL      = input.bool(true, "Show TP/SL Lines", group=grp_vis)
+
+// ============================================================================
+// CORE CALCULATIONS
+// ============================================================================
+
+atr = ta.atr(14)
+avgVolume = ta.sma(volume, volAvgLen)
+
+// Session filter
+currentHour = hour * 100 + minute
+inSession = not useSession or (currentHour >= sessionStart and currentHour <= sessionEnd)
+
+// Daily trade counter
+var int dailyTradeCount = 0
+newDay = ta.change(dayofmonth)
+if newDay
+    dailyTradeCount := 0
+canTrade = dailyTradeCount < maxDailyTrades
+
+// ============================================================================
+// HTF BIAS (Multi-Timeframe)
+// ============================================================================
+
+htfEma = request.security(syminfo.tickerid, htfTimeframe, ta.ema(close, htfEmaLen), lookahead=barmerge.lookahead_off)
+htfClose = request.security(syminfo.tickerid, htfTimeframe, close, lookahead=barmerge.lookahead_off)
+
+htfBullish = htfClose > htfEma
+htfBearish = htfClose < htfEma
+
+// HTF bias background
+htfBgColor = showHTFBias ? (htfBullish ? color.new(color.green, 95) : htfBearish ? color.new(color.red, 95) : na) : na
+bgcolor(htfBgColor, title="HTF Bias Background")
+
+// ============================================================================
+// TRADING RANGE DETECTION
+// ============================================================================
+
+rangeHigh = ta.highest(high, rangeLookback)
+rangeLow  = ta.lowest(low, rangeLookback)
+rangeWidth = rangeHigh - rangeLow
+
+// Check if price is consolidating (range-bound)
+isNarrowRange = rangeWidth < atr * rangeATRMult * math.sqrt(rangeLookback)
+
+// Count bars within range
+var int barsInRange = 0
+withinRange = high <= rangeHigh and low >= rangeLow
+barsInRange := withinRange ? barsInRange + 1 : 0
+
+isConsolidating = barsInRange >= consolidationBars or isNarrowRange
+
+// Dynamic support/resistance from range
+var float rangeSupport    = na
+var float rangeResistance = na
+
+// Use pivot-based support/resistance for more accuracy
+pivotHigh = ta.pivothigh(high, 5, 5)
+pivotLow  = ta.pivotlow(low, 5, 5)
+
+var float lastPivotHigh = na
+var float lastPivotLow  = na
+
+if not na(pivotHigh)
+    lastPivotHigh := pivotHigh
+if not na(pivotLow)
+    lastPivotLow := pivotLow
+
+// Use recent pivot levels as range boundaries
+rangeSupport    := na(lastPivotLow) ? rangeLow : lastPivotLow
+rangeResistance := na(lastPivotHigh) ? rangeHigh : lastPivotHigh
+
+// Plot range levels
+p_sup = plot(rangeSupport, "Range Support", color=color.new(color.green, 60), linewidth=1, style=plot.style_stepline)
+p_res = plot(rangeResistance, "Range Resistance", color=color.new(color.red, 60), linewidth=1, style=plot.style_stepline)
+
+// ============================================================================
+// WYCKOFF SPRING DETECTION
+// ============================================================================
+
+// Spring: price breaks below support and closes back above it
+springBreak     = low < rangeSupport - (atr * springDepth * 0.1)  // wick below support
+springReclaim   = close > rangeSupport                             // closes back inside range
+volumeSpike     = volume > avgVolume * volumeSpikeMult
+bullishCandle   = close > open
+
+isSpring = springBreak and springReclaim and volumeSpike and bullishCandle
+
+// ============================================================================
+// WYCKOFF UPTHRUST DETECTION
+// ============================================================================
+
+// Upthrust: price breaks above resistance and closes back below it
+upthrustBreak   = high > rangeResistance + (atr * upthrustDepth * 0.1)  // wick above resistance
+upthrustReject  = close < rangeResistance                                // closes back inside range
+bearishCandle   = close < open
+
+isUpthrust = upthrustBreak and upthrustReject and volumeSpike and bearishCandle
+
+// ============================================================================
+// ORDER BLOCK DETECTION
+// ============================================================================
+
+// Bullish OB: last bearish candle before a strong bullish move
+bullishOBCondition = close[1] < open[1] and close > open and close > high[1] and (close - open) > atr * 0.5
+
+// Bearish OB: last bullish candle before a strong bearish move
+bearishOBCondition = close[1] > open[1] and close < open and close < low[1] and (open - close) > atr * 0.5
+
+// Store OB levels
+var float bullOB_top    = na
+var float bullOB_bottom = na
+var int   bullOB_bar    = na
+var float bearOB_top    = na
+var float bearOB_bottom = na
+var int   bearOB_bar    = na
+
+if bullishOBCondition
+    bullOB_top    := high[1]
+    bullOB_bottom := low[1]
+    bullOB_bar    := bar_index - 1
+
+if bearishOBCondition
+    bearOB_top    := high[1]
+    bearOB_bottom := low[1]
+    bearOB_bar    := bar_index - 1
+
+// OB validity (not too old)
+bullOBValid = not na(bullOB_bar) and (bar_index - bullOB_bar) < obMaxAge
+bearOBValid = not na(bearOB_bar) and (bar_index - bearOB_bar) < obMaxAge
+
+// Price near OB
+priceAtBullOB = bullOBValid and low <= bullOB_top and low >= bullOB_bottom - atr * 0.3
+priceAtBearOB = bearOBValid and high >= bearOB_bottom and high <= bearOB_top + atr * 0.3
+
+// Draw OBs
+var box bullOBBox = na
+var box bearOBBox = na
+
+if bullishOBCondition and obShowBull
+    if not na(bullOBBox)
+        box.delete(bullOBBox)
+    bullOBBox := box.new(bar_index - 1, bullOB_top, bar_index + obMaxAge, bullOB_bottom, border_color=color.new(color.green, 50), bgcolor=color.new(color.green, 85), text="Bull OB", text_color=color.green, text_size=size.tiny)
+
+if bearishOBCondition and obShowBear
+    if not na(bearOBBox)
+        box.delete(bearOBBox)
+    bearOBBox := box.new(bar_index - 1, bearOB_top, bar_index + obMaxAge, bearOB_bottom, border_color=color.new(color.red, 50), bgcolor=color.new(color.red, 85), text="Bear OB", text_color=color.red, text_size=size.tiny)
+
+// ============================================================================
+// FAIR VALUE GAP DETECTION
+// ============================================================================
+
+// Bullish FVG: gap between candle 3 high and candle 1 low (3 candles ago)
+bullFVG_top    = low
+bullFVG_bottom = high[2]
+bullFVG_exists = bullFVG_bottom < bullFVG_top and (bullFVG_top - bullFVG_bottom) > atr * fvgMinSize
+
+// Bearish FVG: gap between candle 1 high and candle 3 low
+bearFVG_top    = low[2]
+bearFVG_bottom = high
+bearFVG_exists = bearFVG_top > bearFVG_bottom and (bearFVG_top - bearFVG_bottom) > atr * fvgMinSize
+
+// Store FVG levels
+var float lastBullFVG_top    = na
+var float lastBullFVG_bottom = na
+var int   lastBullFVG_bar    = na
+var float lastBearFVG_top    = na
+var float lastBearFVG_bottom = na
+var int   lastBearFVG_bar    = na
+
+if bullFVG_exists
+    lastBullFVG_top    := bullFVG_top
+    lastBullFVG_bottom := bullFVG_bottom
+    lastBullFVG_bar    := bar_index
+
+if bearFVG_exists
+    lastBearFVG_top    := bearFVG_top
+    lastBearFVG_bottom := bearFVG_bottom
+    lastBearFVG_bar    := bar_index
+
+bullFVGValid = not na(lastBullFVG_bar) and (bar_index - lastBullFVG_bar) < fvgMaxAge
+bearFVGValid = not na(lastBearFVG_bar) and (bar_index - lastBearFVG_bar) < fvgMaxAge
+
+priceAtBullFVG = bullFVGValid and low <= lastBullFVG_top and low >= lastBullFVG_bottom - atr * 0.1
+priceAtBearFVG = bearFVGValid and high >= lastBearFVG_bottom and high <= lastBearFVG_top + atr * 0.1
+
+// Draw FVGs
+var box bullFVGBox = na
+var box bearFVGBox = na
+
+if bullFVG_exists and fvgShow
+    if not na(bullFVGBox)
+        box.delete(bullFVGBox)
+    bullFVGBox := box.new(bar_index - 2, bullFVG_top, bar_index + fvgMaxAge, bullFVG_bottom, border_color=color.new(color.teal, 60), bgcolor=color.new(color.teal, 88), text="FVG", text_color=color.teal, text_size=size.tiny)
+
+if bearFVG_exists and fvgShow
+    if not na(bearFVGBox)
+        box.delete(bearFVGBox)
+    bearFVGBox := box.new(bar_index - 2, bearFVG_top, bar_index + fvgMaxAge, bearFVG_bottom, border_color=color.new(color.orange, 60), bgcolor=color.new(color.orange, 88), text="FVG", text_color=color.orange, text_size=size.tiny)
+
+// ============================================================================
+// ENTRY SIGNALS — CONFLUENCE SCORING
+// ============================================================================
+
+// Long confluence score
+longScore = 0
+longScore += isSpring ? 3 : 0                          // Core signal (required)
+longScore += htfBullish ? 2 : 0                         // HTF alignment
+longScore += priceAtBullOB ? 1 : 0                      // At bullish OB
+longScore += priceAtBullFVG ? 1 : 0                     // At bullish FVG
+
+// Short confluence score
+shortScore = 0
+shortScore += isUpthrust ? 3 : 0                        // Core signal (required)
+shortScore += htfBearish ? 2 : 0                        // HTF alignment
+shortScore += priceAtBearOB ? 1 : 0                     // At bearish OB
+shortScore += priceAtBearFVG ? 1 : 0                    // At bearish FVG
+
+// Minimum score thresholds
+minScoreLong  = 5   // Spring(3) + HTF(2) minimum = 5, OB/FVG are bonus
+minScoreShort = 5
+
+// Final entry conditions
+longEntry  = longScore >= minScoreLong and inSession and canTrade and strategy.position_size == 0
+shortEntry = shortScore >= minScoreShort and inSession and canTrade and strategy.position_size == 0
+
+// ============================================================================
+// RISK MANAGEMENT — SL & TP
+// ============================================================================
+
+var float entryPrice = na
+var float stopLoss   = na
+var float takeProfit = na
+
+if longEntry
+    entryPrice := close
+    stopLoss   := low - (atr * slBuffer)
+    risk       = entryPrice - stopLoss
+    takeProfit := entryPrice + (risk * rrRatio)
+    dailyTradeCount += 1
+
+if shortEntry
+    entryPrice := close
+    stopLoss   := high + (atr * slBuffer)
+    risk       = stopLoss - entryPrice
+    takeProfit := entryPrice - (risk * rrRatio)
+    dailyTradeCount += 1
+
+// ============================================================================
+// STRATEGY EXECUTION
+// ============================================================================
+
+if longEntry
+    strategy.entry("Wyckoff Long", strategy.long)
+    strategy.exit("Long Exit", "Wyckoff Long", stop=stopLoss, limit=takeProfit)
+
+if shortEntry
+    strategy.entry("Wyckoff Short", strategy.short)
+    strategy.exit("Short Exit", "Wyckoff Short", stop=stopLoss, limit=takeProfit)
+
+// ============================================================================
+// VISUAL SIGNALS
+// ============================================================================
+
+// Entry markers
+plotshape(longEntry and showLabels, title="Spring Entry", text="SPRING\nLONG", textcolor=color.white, style=shape.labelup, location=location.belowbar, color=color.green, size=size.small)
+plotshape(shortEntry and showLabels, title="Upthrust Entry", text="UPTHRUST\nSHORT", textcolor=color.white, style=shape.labeldown, location=location.abovebar, color=color.red, size=size.small)
+
+// Volume spike indicator
+plotshape(volumeSpike, title="Volume Spike", style=shape.diamond, location=location.bottom, color=color.new(color.yellow, 30), size=size.tiny)
+
+// TP/SL lines on entry
+var line slLine = na
+var line tpLine = na
+
+if (longEntry or shortEntry) and showTPSL
+    if not na(slLine)
+        line.delete(slLine)
+    if not na(tpLine)
+        line.delete(tpLine)
+    slLine := line.new(bar_index, stopLoss, bar_index + 50, stopLoss, color=color.red, style=line.style_dashed, width=1)
+    tpLine := line.new(bar_index, takeProfit, bar_index + 50, takeProfit, color=color.green, style=line.style_dashed, width=1)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+
+alertcondition(longEntry, title="Wyckoff Spring Long", message="WYCKOFF SPRING — Long Entry Signal\nConfluence Score: {{plot_0}}")
+alertcondition(shortEntry, title="Wyckoff Upthrust Short", message="WYCKOFF UPTHRUST — Short Entry Signal")
+alertcondition(longEntry or shortEntry, title="Any Wyckoff Signal", message="Wyckoff Setup Detected!")
+
+// ============================================================================
+// INFO TABLE
+// ============================================================================
+
+var table infoTable = table.new(position.top_right, 2, 8, bgcolor=color.new(color.black, 80), border_width=1, border_color=color.new(color.gray, 60))
+
+if barstate.islast
+    table.cell(infoTable, 0, 0, "Wyckoff SMC", text_color=color.white, text_size=size.small, bgcolor=color.new(color.purple, 60))
+    table.cell(infoTable, 1, 0, "Dashboard", text_color=color.white, text_size=size.small, bgcolor=color.new(color.purple, 60))
+
+    table.cell(infoTable, 0, 1, "HTF Bias", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 1, htfBullish ? "BULLISH ▲" : htfBearish ? "BEARISH ▼" : "NEUTRAL —", text_color=htfBullish ? color.green : htfBearish ? color.red : color.gray, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 2, "Range", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 2, str.tostring(rangeSupport, format.mintick) + " — " + str.tostring(rangeResistance, format.mintick), text_color=color.white, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 3, "Vol Spike", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 3, volumeSpike ? "YES ⚡" : "NO", text_color=volumeSpike ? color.yellow : color.gray, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 4, "Bull OB", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 4, bullOBValid ? "ACTIVE" : "NONE", text_color=bullOBValid ? color.green : color.gray, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 5, "Bear OB", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 5, bearOBValid ? "ACTIVE" : "NONE", text_color=bearOBValid ? color.red : color.gray, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 6, "Long Score", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 6, str.tostring(longScore) + " / " + str.tostring(minScoreLong), text_color=longScore >= minScoreLong ? color.green : color.gray, text_size=size.tiny)
+
+    table.cell(infoTable, 0, 7, "Short Score", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTable, 1, 7, str.tostring(shortScore) + " / " + str.tostring(minScoreShort), text_color=shortScore >= minScoreShort ? color.red : color.gray, text_size=size.tiny)
